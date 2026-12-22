@@ -1,8 +1,10 @@
+import logging
+import mimetypes
 from pathlib import Path
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, aliased
 
@@ -34,6 +36,14 @@ from .platform_services import (
     grant_subscription_month,
     match_request,
 )
+from .storage import (
+    PRIVATE_RECEIPT_BUCKET,
+    StorageError,
+    StorageObjectNotFound,
+    delete_object,
+    download_object,
+    upload_object,
+)
 from .schemas import (
     ClientPropertyRequestIn,
     ClientRequestStatus,
@@ -54,6 +64,27 @@ router = APIRouter(prefix="/api")
 RECEIPT_DIR = settings.private_receipt_dir
 RECEIPT_DIR.mkdir(parents=True, exist_ok=True)
 PLAN_PRICES = {"pro": 5000, "premium": 10000}
+_logger = logging.getLogger(__name__)
+
+
+def _receipt_response(filename: str):
+    if settings.supabase_storage_enabled:
+        try:
+            content = download_object(PRIVATE_RECEIPT_BUCKET, filename)
+        except StorageObjectNotFound as exc:
+            raise HTTPException(404, "The uploaded receipt file is no longer available") from exc
+        except StorageError as exc:
+            raise HTTPException(502, "Private receipt storage is unavailable. Please try again.") from exc
+        return Response(
+            content,
+            media_type=mimetypes.guess_type(filename)[0] or "application/octet-stream",
+            headers={"Cache-Control": "private, no-store"},
+        )
+
+    path = RECEIPT_DIR / filename
+    if not path.is_file():
+        raise HTTPException(404, "The uploaded receipt file is no longer available")
+    return FileResponse(path)
 
 
 def _profile(db: Session, user: User) -> Agent:
@@ -856,7 +887,18 @@ async def submit_payment(
     if not is_valid(content):
         raise HTTPException(415, "The receipt file does not match its file type")
     filename = f"{uuid4().hex}{suffix}"
-    (RECEIPT_DIR / filename).write_bytes(content)
+    if settings.supabase_storage_enabled:
+        try:
+            await upload_object(
+                PRIVATE_RECEIPT_BUCKET,
+                filename,
+                content,
+                receipt.content_type or "application/octet-stream",
+            )
+        except StorageError as exc:
+            raise HTTPException(502, "Private receipt storage is unavailable. Please try again.") from exc
+    else:
+        (RECEIPT_DIR / filename).write_bytes(content)
     submission = PaymentSubmission(
         agent_id=profile.id,
         plan=plan,
@@ -869,7 +911,13 @@ async def submit_payment(
         db.commit()
     except Exception:
         db.rollback()
-        (RECEIPT_DIR / filename).unlink(missing_ok=True)
+        if settings.supabase_storage_enabled:
+            try:
+                delete_object(PRIVATE_RECEIPT_BUCKET, filename)
+            except StorageError as cleanup_error:
+                _logger.error("Could not remove an unreferenced payment receipt: %s", cleanup_error)
+        else:
+            (RECEIPT_DIR / filename).unlink(missing_ok=True)
         raise
     db.refresh(submission)
     return {"id": submission.id, "status": submission.status, "amount": PLAN_PRICES[plan]}
@@ -918,10 +966,7 @@ def get_agent_receipt(
     payment = db.get(PaymentSubmission, payment_id)
     if not payment or payment.agent_id != profile.id:
         raise HTTPException(404, "Receipt not found")
-    path = RECEIPT_DIR / payment.receipt_filename
-    if not path.is_file():
-        raise HTTPException(404, "The uploaded receipt file is no longer available")
-    return FileResponse(path)
+    return _receipt_response(payment.receipt_filename)
 
 
 @router.get("/admin/agents")
@@ -1028,10 +1073,7 @@ def admin_payment_receipt(
     payment = db.get(PaymentSubmission, payment_id)
     if not payment:
         raise HTTPException(404, "Payment submission not found")
-    path = RECEIPT_DIR / payment.receipt_filename
-    if not path.is_file():
-        raise HTTPException(404, "The uploaded receipt file is no longer available")
-    return FileResponse(path)
+    return _receipt_response(payment.receipt_filename)
 
 
 @router.post("/admin/payments/{payment_id}/review")

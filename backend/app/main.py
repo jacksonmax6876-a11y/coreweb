@@ -2,7 +2,7 @@ from pathlib import Path
 import hashlib
 import secrets
 from uuid import uuid4
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from fastapi import FastAPI, Depends, HTTPException, Query, UploadFile, File, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,6 +22,14 @@ from .platform_services import (
     evaluate_referral_rewards,
     match_approved_property,
     property_fingerprint,
+)
+from .storage import (
+    PROPERTY_IMAGE_BUCKET,
+    StorageError,
+    StorageObjectNotFound,
+    download_object,
+    public_object_url,
+    upload_object,
 )
 
 app = FastAPI(title="CoreWeb Propulse NG API", version="0.1.0",
@@ -141,8 +149,16 @@ async def upload_image(
     if not valid_image:
         raise HTTPException(415, "The selected file is not a valid image")
     filename = f"{uuid4().hex}{suffix}"
-    (UPLOAD_DIR / filename).write_bytes(content)
-    return {"image_url": str(request.base_url).rstrip("/") + f"/uploads/{filename}"}
+    if settings.supabase_storage_enabled:
+        try:
+            await upload_object(PROPERTY_IMAGE_BUCKET, filename, content, image.content_type or "")
+        except StorageError as exc:
+            raise HTTPException(502, "Property image storage is unavailable. Please try again.") from exc
+        image_url = public_object_url(PROPERTY_IMAGE_BUCKET, filename)
+    else:
+        (UPLOAD_DIR / filename).write_bytes(content)
+        image_url = str(request.base_url).rstrip("/") + f"/uploads/{filename}"
+    return {"image_url": image_url}
 
 @app.get("/api/properties", response_model=list[PropertyOut])
 def list_properties(
@@ -188,13 +204,35 @@ def create_property(
     values = payload.model_dump()
     fingerprint = property_fingerprint(values)
     image_url = urlparse(str(payload.image_url))
-    origin = urlparse(str(request.base_url))
-    if image_url.netloc != origin.netloc or not image_url.path.startswith("/uploads/"):
-        raise HTTPException(422, "Upload the property photo from your device before submitting")
-    image_path = UPLOAD_DIR / Path(image_url.path).name
-    if not image_path.is_file():
-        raise HTTPException(422, "The uploaded property photo could not be found")
-    image_sha256 = hashlib.sha256(image_path.read_bytes()).hexdigest()
+    if settings.supabase_storage_enabled:
+        storage_origin = urlparse(settings.supabase_url)
+        public_prefix = f"/storage/v1/object/public/{PROPERTY_IMAGE_BUCKET}/"
+        object_key = unquote(image_url.path[len(public_prefix):])
+        if (
+            image_url.scheme != "https"
+            or image_url.netloc.lower() != storage_origin.netloc.lower()
+            or not image_url.path.startswith(public_prefix)
+            or image_url.query
+            or image_url.fragment
+            or not object_key
+            or Path(object_key).name != object_key
+        ):
+            raise HTTPException(422, "Upload the property photo from your device before submitting")
+        try:
+            image_content = download_object(PROPERTY_IMAGE_BUCKET, object_key)
+        except StorageObjectNotFound as exc:
+            raise HTTPException(422, "The uploaded property photo could not be found") from exc
+        except StorageError as exc:
+            raise HTTPException(502, "Property image storage is unavailable. Please try again.") from exc
+    else:
+        origin = urlparse(str(request.base_url))
+        if image_url.netloc != origin.netloc or not image_url.path.startswith("/uploads/"):
+            raise HTTPException(422, "Upload the property photo from your device before submitting")
+        image_path = UPLOAD_DIR / Path(image_url.path).name
+        if not image_path.is_file():
+            raise HTTPException(422, "The uploaded property photo could not be found")
+        image_content = image_path.read_bytes()
+    image_sha256 = hashlib.sha256(image_content).hexdigest()
     duplicate = db.query(Property.id).filter(
         or_(
             Property.listing_fingerprint == fingerprint,

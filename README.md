@@ -62,10 +62,10 @@ PostgreSQL data, uploaded property photos and private payment receipts are persi
 
 ### Deploying the frontend to Vercel
 
-The Next.js frontend can be deployed to Vercel. The FastAPI API, PostgreSQL database, and persistent storage for uploaded property photos and private payment receipts must be hosted separately; Vercel does not provide the persistent backend storage this app needs.
+The Next.js frontend can be deployed to Vercel. The FastAPI API can run on Render's free web service, with PostgreSQL and uploaded files hosted separately on Supabase Free. Vercel does not provide the persistent backend storage this app needs.
 
-1. Push this project to a Git provider and import it into Vercel. The included `render.yaml` is a Render Blueprint for the API, managed PostgreSQL database, and persistent file disk. Review the selected Render plans and their current costs before creating the Blueprint; the web service, database, and persistent disk require paid resources.
-2. Set the Vercel project **Root Directory** to `frontend` and keep the framework preset as **Next.js**.
+1. Deploy the frontend from the `frontend` directory with the Vercel CLI. The included `render.yaml` is a Render Blueprint for a free API web service backed by Supabase Postgres and Storage.
+2. For a Git-connected Vercel project, set **Root Directory** to `frontend` and keep the framework preset as **Next.js**.
 3. Add these Production environment variables, replacing the example URLs with your deployed domains:
 
    ```text
@@ -75,10 +75,11 @@ The Next.js frontend can be deployed to Vercel. The FastAPI API, PostgreSQL data
    ```
 
    `NEXT_PUBLIC_API_URL` is used by browser requests. `API_INTERNAL_URL` is used by the server-rendered property sharing metadata. Set both to the publicly reachable HTTPS API URL.
-4. After creating the Render Blueprint, replace its `CORS_ORIGINS` placeholder with the exact Vercel production and custom-domain origins, for example `https://my-site.vercel.app,https://www.example.com`.
-5. Redeploy the Vercel frontend after setting its environment variables. Check `/api/health` on the API and test agent sign-in, listing uploads, and payment receipt uploads on the deployed site.
+4. Create a Supabase Free project. Create a public `property-images` bucket and a private `private-receipts` bucket. Configure the Render Blueprint's `DATABASE_URL`, `SUPABASE_URL`, and `SUPABASE_SERVICE_ROLE_KEY` with your Supabase project's values. Use the Supabase session pooler connection string for `DATABASE_URL`; keep the service-role key only in the backend environment.
+5. Keep `CORS_ORIGINS` limited to the exact Vercel production and custom-domain origins, for example `https://coreweb-propulse-ng.vercel.app,https://www.example.com`.
+6. Redeploy the Vercel frontend after setting its environment variables. Check `/api/health` on the API and test agent sign-in, listing uploads, and payment receipt uploads on the deployed site.
 
-The Render Blueprint creates a new database; it does not migrate local accounts, listings, or enquiries. Do not use the default development secret, expose private receipt storage publicly, or deploy the backend with ephemeral filesystem storage.
+Supabase Free includes 500 MB of database storage and 1 GB of file storage; free projects may pause after a week without activity. Render's free web service can spin down after 15 minutes of inactivity and has an ephemeral filesystem, so database and uploaded-file data must use Supabase. Render does not migrate local accounts, listings, or enquiries; do not upload the local database or expose the service-role key to the frontend.
 
 ## Administrator access
 
